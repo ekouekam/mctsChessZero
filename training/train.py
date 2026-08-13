@@ -4,6 +4,7 @@ import numpy as np
 from collections import deque
 from ..agents.chess_rl import ChessRL
 from ..game.board import Board
+from game.move_encoding import dict_to_policy_vector, move_to_index
 
 def self_play(agent, num_games=1):
     """Joue une partie d'auto-jeu et retourne les exemples (état, politique, récompense)"""
@@ -23,9 +24,9 @@ def self_play(agent, num_games=1):
             probs_list = [probs[m] for m in moves]
             move = np.random.choice(moves, p=probs_list)
             # Stocker l'état et la politique cible
-            policy_target = torch.zeros(73*8*8)  # taille dummy
-            # Simplifié : on ne peut pas facilement mapper, on ignore pour l'exemple
-            # Dans une vraie implémentation, on convertit le coup en index.
+            policy_target_vec = dict_to_policy_vector(probs)  # shape (4672,)
+            # convertir en torch tensor shape (4672,)
+            policy_target = torch.from_numpy(policy_target_vec).float() #Convertir coup en index 
             states.append(state_tensor)
             policies.append(policy_target)  # placeholder
             players.append(board.current_player)

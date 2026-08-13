@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 from .node import Node
+from game.move_encoding import move_to_index, policy_vector_to_dict
 import numpy as np
 
 class Engine:
@@ -25,17 +26,35 @@ class Engine:
                 # Obtenir les probabilités du réseau
                 input_tensor = state.to_input()
                 policy_probs, value = self.model.predict(input_tensor)
+                # policy_probs est un vecteur numpy shape (4672,)
                 # Convertir policy_probs en dict pour les coups légaux
+                policy_flat = policy_probs.reshape(-1)
+                # construire move_probs pour les coups légaux à partir du vecteur réseau
                 legal_moves = state.get_legal_moves()
                 move_probs = {}
-                # mapping simplifié : on associe chaque coup à sa probabilité (non trivial)
-                # Pour l'exemple, on distribue équitablement, mais normalement on utilise les indices
-                # Ici on suppose que policy_probs est un vecteur de taille 73*8*8? On simplifie.
-                # Solution: on utilise une distribution uniforme + le réseau donnera plus tard.
-                # Pour l'instant, on fait une approximation.
-                prob_per_move = 1.0 / len(legal_moves)
+                # mapping : on associe chaque coup à sa probabilité (non trivial)
+                # On distribue en utilisant les indices
+                # On utilise une distribution uniforme + le réseau.
+
+                total = 0.0
                 for move in legal_moves:
-                    move_probs[move] = prob_per_move
+                   try:
+                      idx = move_to_index(move)
+                      p = float(policy_flat[idx])
+                   except Exception:
+                      p = 0.0
+                   move_probs[move] = p
+                   total += p
+                # si tout à zéro (réseau donne 0 pour tous les coups ou mapping a échoué), fallback uniforme
+                if total <= 0.0:
+                    prob_per_move = 1.0 / len(legal_moves)
+                    for move in legal_moves:
+                       move_probs[move] = prob_per_move
+                else:
+                     # renormaliser
+                     for move in move_probs:
+                        move_probs[move] /= total
+                
                 node.expand(legal_moves, move_probs)
             else:
                 # état terminal, on récupère la valeur (échec et mat ou pat)
