@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import torch
 import copy
 import numpy as np
 from .pieces import King, Queen, Rook, Bishop, Knight, Pawn
