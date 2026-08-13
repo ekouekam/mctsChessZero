@@ -426,6 +426,141 @@ class Board:
             tensor[17, x, y] = 1.0
         # Canaux 18 et 19 réservés (nombre de coups sans capture, etc.)
         return torch.tensor(tensor, dtype=torch.float32)
+        # 8 queen-like directions (N, NE, E, SE, S, SW, W, NW)
+DIRS = [(-1,0), (-1,1), (0,1), (1,1), (1,0), (1,-1), (0,-1), (-1,-1)]
+KNIGHT_OFFSETS = [(-2,-1),(-2,1),(2,-1),(2,1),(-1,-2),(-1,2),(1,-2),(1,2)]
+
+PROMO_PIECES = {'q':0, 'r':1, 'b':2, 'n':3}  # simple mapping for promotions
+
+PLANE_PER_FROM = 73
+TOTAL_PLANES = 73 * 64  # 4672
+
+def _in_bounds(r,c):
+    return 0 <= r < 8 and 0 <= c < 8
+
+def move_to_index(move):
+    """
+    move: ((r1,c1), (r2,c2)) or ((r1,c1),(r2,c2),'q') if promotion
+    returns: index in [0, 4671]
+    """
+    if len(move) == 3:
+        (r1,c1),(r2,c2),promo = move
+    else:
+        (r1,c1),(r2,c2) = move
+        promo = None
+
+    from_idx = r1*8 + c1
+    dr = r2 - r1
+    dc = c2 - c1
+
+    # promotions (map to final promotion planes)
+    if promo is not None:
+        # map promotion to one of the last planes (64..72)
+        promo_idx = PROMO_PIECES.get(promo, 0)
+        local_plane = 56 + 8 + promo_idx  # 64..67 (we keep simple mapping)
+        return from_idx * PLANE_PER_FROM + local_plane
+
+    # knight moves
+    for k, (kr,kc) in enumerate(KNIGHT_OFFSETS):
+        if (dr,dc) == (kr,kc):
+            local_plane = 56 + k  # 56..63
+            return from_idx * PLANE_PER_FROM + local_plane
+
+    # directional moves
+    if dr == 0 and dc == 0:
+        raise ValueError("Zero-length move")
+    step_r = 0 if dr == 0 else (dr // abs(dr))
+    step_c = 0 if dc == 0 else (dc // abs(dc))
+    if (step_r, step_c) not in DIRS:
+        # possibly a weird move (shouldn't happen)
+        # fallback: treat as nearest direction
+        # find best matching direction
+        best = min(range(len(DIRS)), key=lambda i: (DIRS[i][0]-step_r)**2 + (DIRS[i][1]-step_c)**2)
+        dir_idx = best
+    else:
+        dir_idx = DIRS.index((step_r, step_c))
+    distance = max(abs(dr), abs(dc))
+    if distance < 1 or distance > 7:
+        # out of considered range (shouldn't happen), clamp
+        distance = min(max(distance,1),7)
+    local_plane = dir_idx * 7 + (distance - 1)  # 0..55
+    return from_idx * PLANE_PER_FROM + local_plane
+
+def index_to_move(index):
+    """
+    inverse of move_to_index.
+    returns ((r1,c1),(r2,c2), promo_or_None)
+    """
+    from_idx = index // PLANE_PER_FROM
+    local = index % PLANE_PER_FROM
+    r1 = from_idx // 8
+    c1 = from_idx % 8
+
+    if local >= 64:
+        promo_idx = local - 64
+        promo = None
+        for k,v in PROMO_PIECES.items():
+            if v == promo_idx:
+                promo = k
+                break
+        # we don't have capture info here; assume forward move (white->up, black->down unknown)
+        # Try default forward (r1-1)
+        r2 = r1 - 1 if _in_bounds(r1-1, c1) else r1
+        c2 = c1
+        return (r1,c1),(r2,c2),promo
+
+    if local >= 56:
+        knight_idx = local - 56
+        kr,kc = KNIGHT_OFFSETS[knight_idx]
+        r2 = r1 + kr
+        c2 = c1 + kc
+        return (r1,c1),(r2,c2),None
+
+    dir_idx = local // 7
+    dist = (local % 7) + 1
+    dr,dc = DIRS[dir_idx]
+    r2 = r1 + dr * dist
+    c2 = c1 + dc * dist
+    return (r1,c1),(r2,c2),None
+
+def policy_vector_to_dict(policy_vector, board):
+    """
+    policy_vector: 1D numpy array length 4672 OR shape (73,8,8)
+    board: Board instance (to get legal moves)
+    returns dict {move: prob}
+    """
+    if policy_vector.ndim == 3:
+        # (73,8,8)
+        vec = policy_vector.reshape(-1)
+    else:
+        vec = policy_vector.reshape(-1)
+    probs = {}
+    legal = board.get_legal_moves()
+    for mv in legal:
+        # Note: board may not expose promotions explicitly; if your board uses promotions
+        # include promo in mv as third element.
+        try:
+            idx = move_to_index(mv)
+        except Exception:
+            continue
+        probs[mv] = float(vec[idx])
+    # renormalize
+    s = sum(probs.values())
+    if s > 0:
+        for k in probs:
+            probs[k] /= s
+    return probs
+
+def dict_to_policy_vector(move_prob_dict):
+    """
+    returns numpy array shape (4672,) with probabilities placed at corresponding indices.
+    """
+    vec = np.zeros(TOTAL_PLANES, dtype=np.float32)
+    for mv, p in move_prob_dict.items():
+        idx = move_to_index(mv)
+        vec[idx] = p
+    # if using shape (73,8,8) reshape will be used by caller
+    return vec
 
 """# ChessNET
 
@@ -590,59 +725,72 @@ class Node:
 
 
 class Engine:
-    """Moteur MCTS utilisant le réseau neuronal pour guider la recherche."""
     def __init__(self, model, simulations=800):
         self.model = model
         self.simulations = simulations
 
     def search(self, board):
-        """Retourne le meilleur coup après simulations."""
         root = Node(board.copy())
         for _ in range(self.simulations):
             node = root
             state = board.copy()
             path = []
 
-            # --- Sélection ---
+            # Selection
             while not node.is_leaf():
                 node = node.select_child()
                 state.apply_move(node.move)
                 path.append(node)
 
-            # --- Évaluation ---
+            # Expansion et évaluation
             if not state.is_terminal():
-                # Le réseau donne politique et valeur
+                # Obtenir les probabilités du réseau
                 input_tensor = state.to_input()
-                policy_vec, value = self.model.predict(input_tensor)
-
-                # Transformer policy_vec (taille 73*8*8) en dictionnaire {move: prob}
-                # Version simplifiée : distribution uniforme sur les coups légaux
-                # (Dans une implémentation complète, il faudrait mapper chaque coup vers un index)
+                policy_probs, value = self.model.predict(input_tensor)
+                # policy_probs est un vecteur numpy shape (4672,)
+                # Convertir policy_probs en dict pour les coups légaux
+                policy_flat = policy_probs.reshape(-1)
+                # construire move_probs pour les coups légaux à partir du vecteur réseau
                 legal_moves = state.get_legal_moves()
-                move_probs = {move: 1.0/len(legal_moves) for move in legal_moves}
+                move_probs = {}
+                total = 0.0
+                for move in legal_moves:
+                    try:
+                        idx = move_to_index(move)
+                        p = float(policy_flat[idx])
+                    except Exception:
+                        p = 0.0
+                    move_probs[move] = p
+                    total += p
+                # si tout à zéro (réseau donne 0 pour tous les coups ou mapping a échoué), fallback uniforme
+                if total <= 0.0:
+                    prob_per_move = 1.0 / len(legal_moves)
+                    for move in legal_moves:
+                        move_probs[move] = prob_per_move
+                else:
+                    # renormaliser
+                    for move in move_probs:
+                        move_probs[move] /= total
+
                 node.expand(legal_moves, move_probs)
             else:
-                # État terminal : valeur = -1 si mat pour le joueur qui vient de jouer, 0 si pat
+                # état terminal, on récupère la valeur (échec et mat ou pat)
                 if state.is_checkmate():
-                    value = -1.0
+                    value = -1.0  # celui qui vient de jouer a perdu
                 else:
                     value = 0.0
 
-            # --- Rétropropagation ---
+            # Backpropagation
             for n in reversed(path):
-                n.update(-value)   # inversion perspective
+                n.update(-value)  # car perspective changeante
                 value = -value
-            root.update(-value)
-
-        # Coup final : celui qui a été le plus visité
+            root.update(-value)  # pour le root aussi
+        # Retourner le meilleur coup selon les visites
         best = root.best_child(temperature=0)
         return best.move
 
     def get_action_probs(self, board, temperature=0.1):
-        """
-        Après recherche, retourne un dictionnaire {coup: probabilité} basé sur les visites.
-        Utile pour l'auto‑jeu (échantillonnage stochastique).
-        """
+        """Retourne un dict {move: prob} basé sur les visites après recherche"""
         root = Node(board.copy())
         for _ in range(self.simulations):
             node = root
@@ -654,9 +802,29 @@ class Engine:
                 path.append(node)
             if not state.is_terminal():
                 input_tensor = state.to_input()
-                policy_vec, value = self.model.predict(input_tensor)
+                policy_probs, value = self.model.predict(input_tensor)
+                # policy_probs est un vecteur numpy shape (4672,)
+                policy_flat = policy_probs.reshape(-1)
                 legal_moves = state.get_legal_moves()
-                move_probs = {move: 1.0/len(legal_moves) for move in legal_moves}
+                move_probs = {}
+                total = 0.0
+                for move in legal_moves:
+                    try:
+                        idx = move_to_index(move)
+                        p = float(policy_flat[idx])
+                    except Exception:
+                        p = 0.0
+                    move_probs[move] = p
+                # si tout à zéro (réseau donne 0 pour tous les coups ou mapping a échoué), fallback uniforme
+                total = sum(move_probs.values())
+                if total <= 0.0:
+                    prob_per_move = 1.0 / len(legal_moves)
+                    for move in legal_moves:
+                        move_probs[move] = prob_per_move
+                else:
+                    # renormaliser
+                    for move in move_probs:
+                        move_probs[move] /= total
                 node.expand(legal_moves, move_probs)
             else:
                 value = -1.0 if state.is_checkmate() else 0.0
@@ -664,13 +832,13 @@ class Engine:
                 n.update(-value)
                 value = -value
             root.update(-value)
-
         # Calcul des probabilités à partir des visites
         probs = {}
-        total = sum(c.visits for c in root.children)
-        if total > 0:
-            for child in root.children:
-                probs[child.move] = child.visits / total
+        total_visits = sum(c.visits for c in root.children)
+        if total_visits == 0:
+            return {}
+        for child in root.children:
+            probs[child.move] = child.visits / total_visits
         return probs
 
 """#ChessRL
@@ -738,69 +906,59 @@ train (Boucle d'auto-jeu et entrainement)
 # =============================================================================
 
 def self_play(agent, num_games=1):
-    """
-    Joue des parties complètes en utilisant l'agent pour les deux couleurs.
-    Retourne une liste d'exemples (état, politique cible, valeur).
-    """
+    """Joue une partie d'auto-jeu et retourne les exemples (état, politique, récompense)"""
     examples = []
     for _ in range(num_games):
         board = Board()
         states = []
         policies = []
-        players = []   # couleur du joueur qui a joué à chaque étape
+        players = []
         while not board.is_terminal():
             state_tensor = board.to_input()
             probs = agent.get_action_probs(board, temperature=0.1)
+            # Choisir un coup selon les probabilités
             moves = list(probs.keys())
             if not moves:
                 break
             probs_list = [probs[m] for m in moves]
-            chosen_move = np.random.choice(moves, p=probs_list)
-
-            # Création de la politique cible : vecteur de probabilités sur tous les coups possibles
-            # Ici, pour simplifier, on stocke un vecteur factice. Dans une vraie implémentation,
-            # on mapperait chaque coup à un index et on remplirait le vecteur des probabilités.
-            # On note que le réseau produit un vecteur de taille 73*8*8, mais nous n'implémentons pas
-            # le mapping complet. Pour l'exemple, on utilise un vecteur nul.
-            policy_target = torch.zeros(73*8*8)  # dummy
-            # (En production, il faudrait utiliser la fonction de codage des coups)
-
+            move = np.random.choice(moves, p=probs_list)
+            # Stocker l'état et la politique cible
+            policy_target_vec = dict_to_policy_vector(probs)  # shape (4672,)
+            # convertir en torch tensor shape (4672,)
+            policy_target = torch.from_numpy(policy_target_vec).float() #Convertir coup en index
             states.append(state_tensor)
-            policies.append(policy_target)
+            policies.append(policy_target)  # placeholder
             players.append(board.current_player)
-            board.apply_move(chosen_move)
-
-        # Déterminer la valeur finale (du point de vue du joueur qui a joué le coup)
+            board.apply_move(move)
+        # Déterminer la valeur finale
         if board.is_checkmate():
             winner = 'black' if board.current_player == 'white' else 'white'
         else:
-            winner = None   # pat ou autre
-
-        for i in range(len(states)):
+            winner = None
+        # Créer les exemples avec valeur
+        for i, state in enumerate(states):
             if winner is None:
                 value = 0.0
             else:
                 value = 1.0 if players[i] == winner else -1.0
-            examples.append((states[i], policies[i], torch.tensor([value], dtype=torch.float32)))
+            examples.append((state, policies[i], torch.tensor([value], dtype=torch.float32)))
     return examples
 
-
 def train(agent, epochs=10, games_per_epoch=5, batch_size=32):
-    """Boucle d'entraînement principale."""
     for epoch in range(epochs):
-        print(f"Époque {epoch+1}/{epochs}")
-        # Générer des parties d'auto‑jeu
+        print(f"Epoch {epoch+1}/{epochs}")
+        # Générer des données d'auto-jeu
         new_examples = self_play(agent, num_games=games_per_epoch)
         agent.memory.extend(new_examples)
         # Entraîner sur la mémoire
         losses = []
-        for _ in range(10):   # plusieurs étapes d'optimisation par époque
+        for _ in range(10):  # plusieurs étapes d'entraînement par époque
             loss = agent.train_step(batch_size)
             if loss is not None:
                 losses.append(loss)
         avg_loss = np.mean(losses) if losses else 0
         print(f"  Loss moyenne : {avg_loss:.4f}")
-        # Sauvegarde périodique
+        # Sauvegarder le modèle périodiquement
         if (epoch+1) % 5 == 0:
             agent.save_model(f"model_epoch_{epoch+1}.pt")
     agent.save_model("final_model.pt")
