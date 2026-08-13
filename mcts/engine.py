@@ -32,29 +32,25 @@ class Engine:
                 # construire move_probs pour les coups légaux à partir du vecteur réseau
                 legal_moves = state.get_legal_moves()
                 move_probs = {}
-                # mapping : on associe chaque coup à sa probabilité (non trivial)
-                # On distribue en utilisant les indices
-                # On utilise une distribution uniforme + le réseau.
-
                 total = 0.0
                 for move in legal_moves:
-                   try:
-                      idx = move_to_index(move)
-                      p = float(policy_flat[idx])
-                   except Exception:
-                      p = 0.0
-                   move_probs[move] = p
-                   total += p
+                    try:
+                        idx = move_to_index(move)
+                        p = float(policy_flat[idx])
+                    except Exception:
+                        p = 0.0
+                    move_probs[move] = p
+                    total += p
                 # si tout à zéro (réseau donne 0 pour tous les coups ou mapping a échoué), fallback uniforme
                 if total <= 0.0:
                     prob_per_move = 1.0 / len(legal_moves)
                     for move in legal_moves:
-                       move_probs[move] = prob_per_move
+                        move_probs[move] = prob_per_move
                 else:
-                     # renormaliser
-                     for move in move_probs:
+                    # renormaliser
+                    for move in move_probs:
                         move_probs[move] /= total
-                
+
                 node.expand(legal_moves, move_probs)
             else:
                 # état terminal, on récupère la valeur (échec et mat ou pat)
@@ -86,8 +82,28 @@ class Engine:
             if not state.is_terminal():
                 input_tensor = state.to_input()
                 policy_probs, value = self.model.predict(input_tensor)
+                # policy_probs est un vecteur numpy shape (4672,)
+                policy_flat = policy_probs.reshape(-1)
                 legal_moves = state.get_legal_moves()
-                move_probs = {move: policy_probs.get(move, 0.01) for move in legal_moves}
+                move_probs = {}
+                total = 0.0
+                for move in legal_moves:
+                    try:
+                        idx = move_to_index(move)
+                        p = float(policy_flat[idx])
+                    except Exception:
+                        p = 0.0
+                    move_probs[move] = p
+                # si tout à zéro (réseau donne 0 pour tous les coups ou mapping a échoué), fallback uniforme
+                total = sum(move_probs.values())
+                if total <= 0.0:
+                    prob_per_move = 1.0 / len(legal_moves)
+                    for move in legal_moves:
+                        move_probs[move] = prob_per_move
+                else:
+                    # renormaliser
+                    for move in move_probs:
+                        move_probs[move] /= total
                 node.expand(legal_moves, move_probs)
             else:
                 value = -1.0 if state.is_checkmate() else 0.0
