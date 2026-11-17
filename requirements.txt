@@ -1,0 +1,4 @@
+torch>=1.9.0
+numpy>=1.21.0
+python-chess>=1.9.0  # optionnel, pour la validation
+pytest>=6.0.0

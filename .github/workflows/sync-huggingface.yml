@@ -1,0 +1,29 @@
+name: Sync to Hugging Face Hub
+on:
+  push:
+    branches: [ main ]
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Récupérer le code du repo GitHub
+        uses: actions/checkout@v4
+
+      - name: Configurer Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Installer huggingface_hub
+        run: pip install huggingface_hub
+
+      - name: Vérifier que le CLI est bien accessible
+        run: which huggingface-cli
+
+      - name: Pousser vers ton modèle HF
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO_ID: ${{ secrets.HF_REPO }}
+        run: |
+          huggingface-cli upload "$HF_REPO_ID" . --commit-message "Sync auto GitHub"
