@@ -7,10 +7,10 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - name: Récupérer le code du repo GitHub
+      - name: Récupérer le code du repo
         uses: actions/checkout@v4
 
-      - name: Configurer Python
+      - name: Configurer Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -18,12 +18,17 @@ jobs:
       - name: Installer huggingface_hub
         run: pip install huggingface_hub
 
-      - name: Vérifier que le CLI est bien accessible
-        run: which huggingface-cli
-
-      - name: Pousser vers ton modèle HF
+      - name: Synchro vers HF (sans passer par le CLI défectueux)
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          HF_REPO_ID: ${{ secrets.HF_REPO }}
         run: |
-          huggingface-cli upload "$HF_REPO_ID" . --commit-message "Sync auto GitHub"
+          python -c "
+          from huggingface_hub import upload_folder
+          upload_folder(
+              folder_path='.',
+              repo_id='elvis2023/mctsChessZero',
+              repo_type='model',
+              token='$HF_TOKEN',
+              commit_message='Sync auto depuis GitHub'
+          )
+          "
